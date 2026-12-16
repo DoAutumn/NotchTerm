@@ -24,10 +24,21 @@ final class TerminalTaskMonitor: ObservableObject {
     private var titleRefreshCooldownUntil = Date.distantPast
     private var titleRefreshLastCandidateKeys: Set<String> = []
     private var watchers: [DirectoryWatcher] = []
+    /// Per-session `meta.json` dirs under `~/.grok/agent-host/sessions/<id>/`.
+    /// Keyed by lowercased conversation id so we can add/remove without tearing all watchers.
+    private var sessionTitleWatchersById: [String: DirectoryWatcher] = [:]
+    /// Session ids we still need to watch but whose directory was missing at last sync.
+    private var pendingSessionWatchIds: Set<String> = []
     private var aliveCheckTimer: Timer?
     private var frontmostPollTimer: Timer?
     /// Skip overlapping AppleScript probes when a poll is still in flight.
     private var frontmostProbeTask: Task<Void, Never>?
+    /// In-flight refresh should still honor a later `force` with a near-immediate follow-up.
+    private var forceRefreshPending = false
+    /// Last observed mtimes of `pid-*.json` under agent-state (ignore hook.log-only noise).
+    private var lastAgentPidStateMtimes: [String: Date] = [:]
+    /// Generation token so overlapping meta-title loads don't apply stale results.
+    private var metaTitleLoadGeneration: UInt64 = 0
 
     private let aliveCheckInterval: TimeInterval = 45
     /// Poll focused tab so switching Cursor ↔ Claude updates the compact title.
@@ -35,6 +46,8 @@ final class TerminalTaskMonitor: ObservableObject {
     /// Coalesce hook FS bursts (agent can write many times per turn).
     private let hookDebounceInterval: TimeInterval = 0.5
     private let hookFollowUpInterval: TimeInterval = 0.2
+    /// When a forced refresh arrives during an in-flight collect, retry almost immediately.
+    private let forceFollowUpInterval: TimeInterval = 0.05
     /// osascript empty / Automation denied.
     private let titleRefreshFailureCooldown: TimeInterval = 60
     /// Terminal still has a placeholder name — chat title usually appears within a few seconds.
@@ -96,11 +109,14 @@ final class TerminalTaskMonitor: ObservableObject {
         refreshTask = nil
         refreshGeneration &+= 1
         refreshPending = false
+        forceRefreshPending = false
+        metaTitleLoadGeneration &+= 1
         stopDirectoryWatchers()
         titleRefreshTask?.cancel()
         titleRefreshTask = nil
         titleRefreshCooldownUntil = Date.distantPast
         titleRefreshLastCandidateKeys = []
+        lastAgentPidStateMtimes = [:]
     }
 
     func resume() {
@@ -115,6 +131,7 @@ final class TerminalTaskMonitor: ObservableObject {
     func refresh(force: Bool = false) {
         if refreshTask != nil {
             refreshPending = true
+            if force { forceRefreshPending = true }
             return
         }
 
@@ -123,6 +140,8 @@ final class TerminalTaskMonitor: ObservableObject {
             schedulePendingRefresh(after: hookDebounceInterval)
             return
         }
+
+        forceRefreshPending = false
 
         // Quit terminals must stay quit: no osascript, and no leftover notch tasks.
         let running = TerminalController.anySupportedTerminalRunning()
@@ -135,10 +154,12 @@ final class TerminalTaskMonitor: ObservableObject {
         let generation = refreshGeneration
 
         refreshTask = Task { [weak self] in
-            let snapshot = await Task.detached(priority: .utility) {
+            let collected = await Task.detached(priority: .utility) {
                 AgentHookService.pruneStaleStateFiles()
                 ShellHookService.pruneStaleStateFiles()
-                return Self.collectFromHooks()
+                let snapshot = Self.collectFromHooks()
+                let mtimes = Self.agentPidStateMtimes()
+                return (snapshot, mtimes)
             }.value
 
             guard let self else { return }
@@ -154,7 +175,8 @@ final class TerminalTaskMonitor: ObservableObject {
                 self.finishRefresh(runAgain: false, generation: generation)
                 return
             }
-            self.apply(snapshot)
+            self.lastAgentPidStateMtimes = collected.1
+            self.apply(collected.0)
             self.finishRefresh(runAgain: true, generation: generation)
             self.scheduleTitleRefreshIfNeeded()
         }
@@ -299,17 +321,25 @@ final class TerminalTaskMonitor: ObservableObject {
 
     private func startDirectoryWatchers() {
         stopDirectoryWatchers()
-        for dir in [AgentHookService.stateDirectory, ShellHookService.stateDirectory] {
+        let agentDir = AgentHookService.stateDirectory
+        for dir in [agentDir, ShellHookService.stateDirectory] {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let fd = open(dir.path, O_EVTONLY)
             guard fd >= 0 else { continue }
+            let isAgentState = dir.path == agentDir.path
             let source = DispatchSource.makeFileSystemObjectSource(
                 fileDescriptor: fd,
                 eventMask: [.write, .rename, .delete, .extend],
                 queue: .main
             )
             source.setEventHandler { [weak self] in
-                self?.refresh(force: false)
+                guard let self else { return }
+                if isAgentState {
+                    // Only skip debounce when a pid-*.json actually changed — not hook.log.
+                    self.handleAgentStateDirectoryEvent()
+                } else {
+                    self.refresh(force: false)
+                }
             }
             source.setCancelHandler {
                 close(fd)
@@ -317,6 +347,62 @@ final class TerminalTaskMonitor: ObservableObject {
             source.resume()
             watchers.append(DirectoryWatcher(source: source, fd: fd))
         }
+
+        // New session folders under agent-host/sessions (attach watchers; do not re-read all metas).
+        let sessionsRoot = GrokSessionTitleStore.sessionsRoot
+        try? FileManager.default.createDirectory(at: sessionsRoot, withIntermediateDirectories: true)
+        let sessionsFd = open(sessionsRoot.path, O_EVTONLY)
+        if sessionsFd >= 0 {
+            let source = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: sessionsFd,
+                eventMask: [.write, .rename, .delete, .extend],
+                queue: .main
+            )
+            source.setEventHandler { [weak self] in
+                guard let self else { return }
+                if self.syncSessionTitleWatchers() {
+                    self.scheduleGrokMetaTitlesFromDisk()
+                }
+            }
+            source.setCancelHandler {
+                close(sessionsFd)
+            }
+            source.resume()
+            watchers.append(DirectoryWatcher(source: source, fd: sessionsFd))
+        }
+        _ = syncSessionTitleWatchers()
+    }
+
+    /// Force-refresh only when `pid-*.json` mtimes/set changed (idle→running must stay fast).
+    private func handleAgentStateDirectoryEvent() {
+        let current = Self.agentPidStateMtimes()
+        if current == lastAgentPidStateMtimes {
+            // Likely log / tmp noise inside the directory — ignore.
+            return
+        }
+        // Update signature optimistically so bursty duplicate events don't stack work;
+        // refresh() will refresh the signature again after collect.
+        lastAgentPidStateMtimes = current
+        refresh(force: true)
+    }
+
+    nonisolated private static func agentPidStateMtimes() -> [String: Date] {
+        let dir = AgentHookService.stateDirectory
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [:] }
+
+        var result: [String: Date] = [:]
+        for url in files {
+            let name = url.lastPathComponent
+            guard name.hasPrefix("pid-"), url.pathExtension == "json" else { continue }
+            let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))
+                .flatMap(\.contentModificationDate) ?? .distantPast
+            result[name] = mtime
+        }
+        return result
     }
 
     private func stopDirectoryWatchers() {
@@ -324,6 +410,112 @@ final class TerminalTaskMonitor: ObservableObject {
             watcher.source.cancel()
         }
         watchers = []
+        stopSessionTitleWatchers()
+    }
+
+    private func stopSessionTitleWatchers() {
+        for watcher in sessionTitleWatchersById.values {
+            watcher.source.cancel()
+        }
+        sessionTitleWatchersById = [:]
+        pendingSessionWatchIds = []
+    }
+
+    /// Watch each known session dir so `meta.json` title writes update the notch.
+    /// Returns true when at least one new watcher was successfully attached.
+    @discardableResult
+    private func syncSessionTitleWatchers() -> Bool {
+        let desired = Set(
+            known.values.compactMap { tracked -> String? in
+                guard tracked.kind == .agent, tracked.provider == .grok,
+                      let conv = tracked.conversationId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !conv.isEmpty
+                else { return nil }
+                return conv.lowercased()
+            }
+        )
+
+        var attachedNew = false
+
+        // Drop watchers for sessions we no longer track.
+        for id in sessionTitleWatchersById.keys where !desired.contains(id) {
+            sessionTitleWatchersById[id]?.source.cancel()
+            sessionTitleWatchersById.removeValue(forKey: id)
+        }
+        pendingSessionWatchIds = pendingSessionWatchIds.intersection(desired)
+
+        let missing = desired
+            .subtracting(sessionTitleWatchersById.keys)
+            .union(pendingSessionWatchIds)
+
+        for id in missing {
+            let dir = GrokSessionTitleStore.sessionsRoot.appendingPathComponent(id, isDirectory: true)
+            let fd = open(dir.path, O_EVTONLY)
+            guard fd >= 0 else {
+                // Directory may not exist yet — retry on the next sessions-root event / apply.
+                pendingSessionWatchIds.insert(id)
+                continue
+            }
+            pendingSessionWatchIds.remove(id)
+            let source = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: fd,
+                eventMask: [.write, .rename, .delete, .extend],
+                queue: .main
+            )
+            source.setEventHandler { [weak self] in
+                self?.scheduleGrokMetaTitlesFromDisk()
+            }
+            source.setCancelHandler {
+                close(fd)
+            }
+            source.resume()
+            sessionTitleWatchersById[id] = DirectoryWatcher(source: source, fd: fd)
+            attachedNew = true
+        }
+        return attachedNew
+    }
+
+    /// Prefer Grok `meta.json` titles over placeholders / tab leftovers (async read).
+    private func scheduleGrokMetaTitlesFromDisk() {
+        let ids = known.values.compactMap { tracked -> String? in
+            guard tracked.kind == .agent, tracked.provider == .grok else { return nil }
+            return tracked.conversationId
+        }
+        guard !ids.isEmpty else { return }
+        metaTitleLoadGeneration &+= 1
+        let generation = metaTitleLoadGeneration
+        Task { [weak self] in
+            let titles = await Task.detached(priority: .utility) {
+                GrokSessionTitleStore.titles(for: ids)
+            }.value
+            guard let self else { return }
+            guard generation == self.metaTitleLoadGeneration else { return }
+            self.applyGrokMetaTitles(titles)
+        }
+    }
+
+    private func applyGrokMetaTitles(_ titles: [String: String]) {
+        guard !titles.isEmpty else { return }
+        var changed = false
+        for id in known.keys {
+            guard var tracked = known[id], tracked.kind == .agent,
+                  tracked.provider == .grok,
+                  let conv = tracked.conversationId?.lowercased(),
+                  let meta = titles[conv],
+                  !Self.isPlaceholderAgentTitle(meta)
+            else { continue }
+            rememberAgentTitle(meta, conversationId: conv)
+            if tracked.title != meta {
+                tracked.title = meta
+                tracked.ignoredSessionTitle = nil
+                tracked.titleGuardStartedAt = nil
+                known[id] = tracked
+                changed = true
+            }
+        }
+        if changed {
+            publishTasks()
+        }
     }
 
     private func schedulePendingRefresh(after delay: TimeInterval) {
@@ -343,9 +535,15 @@ final class TerminalTaskMonitor: ObservableObject {
         guard generation == refreshGeneration else { return }
         refreshTask = nil
         let again = runAgain && refreshPending
+        let urgent = forceRefreshPending
         refreshPending = false
-        guard again else { return }
-        schedulePendingRefresh(after: hookFollowUpInterval)
+        guard again else {
+            forceRefreshPending = false
+            return
+        }
+        // Preserve urgency across the follow-up scheduling hop.
+        forceRefreshPending = urgent
+        schedulePendingRefresh(after: urgent ? forceFollowUpInterval : hookFollowUpInterval)
         refreshPending = true
     }
 
@@ -394,6 +592,7 @@ final class TerminalTaskMonitor: ObservableObject {
             if names != self.sessionNameCache {
                 self.sessionNameCache = names
             }
+            self.scheduleGrokMetaTitlesFromDisk()
             self.applyTitlesFromCache()
 
             let stillNeed = self.known.values.contains { tracked in
@@ -451,6 +650,18 @@ final class TerminalTaskMonitor: ObservableObject {
                 }
                 // Same-tab resume: name never changed; accept after timeout.
             }
+
+            // Grok: once we have a real meta/memory title, don't let OSC/tab noise overwrite it.
+            if tracked.provider == .grok, !Self.isPlaceholderAgentTitle(tracked.title) {
+                if tracked.ignoredSessionTitle != nil || tracked.titleGuardStartedAt != nil {
+                    tracked.ignoredSessionTitle = nil
+                    tracked.titleGuardStartedAt = nil
+                    known[id] = tracked
+                    changed = true
+                }
+                continue
+            }
+
             // iTerm moved on from the baseline, or stale timeout elapsed.
             tracked.ignoredSessionTitle = nil
             tracked.titleGuardStartedAt = nil
@@ -467,7 +678,11 @@ final class TerminalTaskMonitor: ObservableObject {
     }
 
     /// Snapshot the tab name at bind time and prefer session / remembered title for this conversation.
-    private func bindAgentTitleGuard(_ tracked: inout TrackedTask, sessionTitle: String?) {
+    private func bindAgentTitleGuard(
+        _ tracked: inout TrackedTask,
+        sessionTitle: String?,
+        grokMetaTitles: [String: String]
+    ) {
         let baseline: String? = {
             guard let tty = tracked.tty, let name = sessionNameCache[tty], !name.isEmpty else { return nil }
             let cleaned = Self.cleanedSessionTitle(name)
@@ -482,8 +697,17 @@ final class TerminalTaskMonitor: ObservableObject {
             rememberAgentTitle(sessionTitle, conversationId: tracked.conversationId)
             tracked.ignoredSessionTitle = nil
             tracked.titleGuardStartedAt = nil
+        } else if tracked.provider == .grok,
+                  let conv = tracked.conversationId, !conv.isEmpty,
+                  let meta = grokMetaTitles[conv.lowercased()] ?? grokMetaTitles[conv],
+                  !Self.isPlaceholderAgentTitle(meta) {
+            tracked.title = meta
+            rememberAgentTitle(meta, conversationId: conv)
+            tracked.ignoredSessionTitle = nil
+            tracked.titleGuardStartedAt = nil
         } else if let conv = tracked.conversationId, !conv.isEmpty,
-                  let remembered = titlesByConversationId[conv],
+                  let remembered = titlesByConversationId[conv.lowercased()]
+                    ?? titlesByConversationId[conv],
                   !Self.isPlaceholderAgentTitle(remembered) {
             tracked.title = remembered
         } else {
@@ -496,7 +720,7 @@ final class TerminalTaskMonitor: ObservableObject {
     private func rememberAgentTitle(_ title: String, conversationId: String?) {
         guard let conversationId, !conversationId.isEmpty else { return }
         guard !Self.isPlaceholderAgentTitle(title) else { return }
-        titlesByConversationId[conversationId] = title
+        titlesByConversationId[conversationId.lowercased()] = title
         // Soft cap so a long-lived process doesn't grow forever.
         if titlesByConversationId.count > 80 {
             let drop = titlesByConversationId.count - 60
@@ -533,13 +757,19 @@ final class TerminalTaskMonitor: ObservableObject {
 
     /// New chats often show "Cursor Agent（Python）" / bare job names before the real title exists.
     /// "Claude Code" is a normal Ghostty surface title — keep it (do not treat as placeholder).
+    /// Bare "grok"/"Grok" is Grok's default OSC title before `meta.json` has a real name.
     nonisolated private static func isPlaceholderAgentTitle(_ title: String) -> Bool {
         let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
         if t.isEmpty { return true }
         if t.caseInsensitiveCompare("Cursor Agent") == .orderedSame { return true }
-        // Bare "Claude" is our own fallback label, not a real chat title yet.
+        // Bare "Claude" / "Grok" are our own fallback labels, not real chat titles yet.
         if t.caseInsensitiveCompare("Claude") == .orderedSame { return true }
+        if t.caseInsensitiveCompare("Grok") == .orderedSame { return true }
         if t.caseInsensitiveCompare("agent") == .orderedSame { return true }
+        // Grok idle OSC: "grok" or " - grok"
+        if t.range(of: #"^(?:-\s*)?grok$"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            return true
+        }
         if t.range(
             of: #"^Cursor Agent\s*[（(][^）)]*[）)]$"#,
             options: [.regularExpression, .caseInsensitive]
@@ -556,6 +786,8 @@ final class TerminalTaskMonitor: ObservableObject {
 
     private struct HookSnapshot: Sendable {
         let rows: [HookRow]
+        /// Prefetched off the main actor: lowercased conversationId → meta title.
+        let grokMetaTitles: [String: String]
     }
 
     private struct HookRow: Sendable {
@@ -627,7 +859,12 @@ final class TerminalTaskMonitor: ObservableObject {
             )
         }
 
-        return HookSnapshot(rows: rows)
+        let grokIds = rows.compactMap { row -> String? in
+            guard row.provider == .grok, let conv = row.conversationId, !conv.isEmpty else { return nil }
+            return conv
+        }
+        let grokMetaTitles = GrokSessionTitleStore.titles(for: grokIds)
+        return HookSnapshot(rows: rows, grokMetaTitles: grokMetaTitles)
     }
 
     // MARK: - Apply
@@ -645,7 +882,7 @@ final class TerminalTaskMonitor: ObservableObject {
                 : row.state == "running"
 
             if !row.alive {
-                if let previous = known[id], previous.wasBusy {
+                if let previous = known[id], previous.wasBusy, !previous.completionEmitted {
                     completions.append(
                         TaskCompletionEvent(
                             id: UUID(),
@@ -712,16 +949,32 @@ final class TerminalTaskMonitor: ObservableObject {
                     if isNew { needsTitleGuard = true }
                 }
                 if needsTitleGuard {
-                    bindAgentTitleGuard(&tracked, sessionTitle: row.sessionTitle)
+                    bindAgentTitleGuard(
+                        &tracked,
+                        sessionTitle: row.sessionTitle,
+                        grokMetaTitles: snapshot.grokMetaTitles
+                    )
                 } else if let sessionTitle = row.sessionTitle,
                           !sessionTitle.isEmpty,
                           !Self.isPlaceholderAgentTitle(sessionTitle),
                           tracked.title != sessionTitle {
                     tracked.title = sessionTitle
                     rememberAgentTitle(sessionTitle, conversationId: tracked.conversationId)
+                } else if tracked.provider == .grok,
+                          let conv = tracked.conversationId, !conv.isEmpty,
+                          let meta = snapshot.grokMetaTitles[conv.lowercased()]
+                            ?? snapshot.grokMetaTitles[conv],
+                          !Self.isPlaceholderAgentTitle(meta) {
+                    if tracked.title != meta {
+                        tracked.title = meta
+                        rememberAgentTitle(meta, conversationId: conv)
+                        tracked.ignoredSessionTitle = nil
+                        tracked.titleGuardStartedAt = nil
+                    }
                 } else if Self.isPlaceholderAgentTitle(tracked.title),
                           let conv = tracked.conversationId,
-                          let remembered = titlesByConversationId[conv],
+                          let remembered = titlesByConversationId[conv.lowercased()]
+                            ?? titlesByConversationId[conv],
                           !Self.isPlaceholderAgentTitle(remembered) {
                     tracked.title = remembered
                 }
@@ -764,7 +1017,10 @@ final class TerminalTaskMonitor: ObservableObject {
 
         for (id, previous) in known where nextKnown[id] == nil {
             // Still present as idle git/npm file handled above; true drop = process gone / pruned.
-            if previous.wasBusy, previous.kind == .agent || previous.state.isActiveInNotch {
+            if previous.wasBusy,
+               !previous.completionEmitted,
+               previous.kind == .agent || previous.state.isActiveInNotch
+            {
                 let already = completions.contains { $0.taskID == id }
                 if !already {
                     completions.append(
@@ -782,6 +1038,12 @@ final class TerminalTaskMonitor: ObservableObject {
         }
 
         known = nextKnown
+        let attachedSessionWatchers = syncSessionTitleWatchers()
+        // Prefer titles already fetched off-main during collect; avoid a sync disk hit here.
+        applyGrokMetaTitles(snapshot.grokMetaTitles)
+        if attachedSessionWatchers {
+            scheduleGrokMetaTitlesFromDisk()
+        }
         publishTasks()
 
         if let event = completions.first {

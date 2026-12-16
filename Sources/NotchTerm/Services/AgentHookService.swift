@@ -12,6 +12,12 @@ enum AgentHookService {
             .appendingPathComponent("agent-state", isDirectory: true)
     }
 
+    /// Short-lived `ps` cache so a refresh burst does not spawn one process per state file.
+    private static let processCommandCacheLock = NSLock()
+    private static var processCommandCache: [Int32: (command: String?, at: Date)] = [:]
+    private static let processCommandCacheTTL: TimeInterval = 2.0
+    private static let processCommandCacheMaxEntries = 64
+
     private static var hooksJSONURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".cursor", isDirectory: true)
@@ -56,13 +62,25 @@ enum AgentHookService {
         let sessionTitle: String?
     }
 
+    /// Diagnostic log lives beside `agent-state/`, not inside it (avoids FS watcher storms).
+    nonisolated static var hookLogURL: URL {
+        stateDirectory.deletingLastPathComponent().appendingPathComponent("hook.log")
+    }
+
     /// Last successful hook write age, for diagnostics.
     nonisolated static func lastHookEventAge() -> TimeInterval? {
-        let log = stateDirectory.appendingPathComponent("hook.log")
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: log.path),
-              let date = attrs[.modificationDate] as? Date
-        else { return nil }
-        return Date().timeIntervalSince(date)
+        // Prefer the new location; fall back to legacy path inside agent-state.
+        let candidates = [
+            hookLogURL,
+            stateDirectory.appendingPathComponent("hook.log")
+        ]
+        for log in candidates {
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: log.path),
+                  let date = attrs[.modificationDate] as? Date
+            else { continue }
+            return Date().timeIntervalSince(date)
+        }
+        return nil
     }
 
     @discardableResult
@@ -159,25 +177,49 @@ enum AgentHookService {
         return result
     }
 
-    /// Best-effort `ps` command line for a PID (empty / nil if gone).
+    /// Best-effort `ps` command line for a PID (empty / nil if gone). Cached briefly.
     nonisolated private static func processCommandLine(pid: Int32) -> String? {
+        let now = Date()
+        processCommandCacheLock.lock()
+        if let hit = processCommandCache[pid],
+           now.timeIntervalSince(hit.at) < processCommandCacheTTL
+        {
+            let cached = hit.command
+            processCommandCacheLock.unlock()
+            return cached
+        }
+        processCommandCacheLock.unlock()
+
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/ps")
         proc.arguments = ["-p", String(pid), "-o", "command="]
         let pipe = Pipe()
         proc.standardOutput = pipe
         proc.standardError = Pipe()
+        var cmd: String?
         do {
             try proc.run()
             proc.waitUntilExit()
+            if proc.terminationStatus == 0 {
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                let raw = String(data: data, encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                cmd = (raw?.isEmpty == false) ? raw : nil
+            }
         } catch {
-            return nil
+            cmd = nil
         }
-        guard proc.terminationStatus == 0 else { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        let cmd = String(data: data, encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return (cmd?.isEmpty == false) ? cmd : nil
+
+        processCommandCacheLock.lock()
+        processCommandCache[pid] = (cmd, now)
+        if processCommandCache.count > processCommandCacheMaxEntries {
+            let drop = processCommandCache.count - (processCommandCacheMaxEntries / 2)
+            for key in processCommandCache.keys.prefix(drop) {
+                processCommandCache.removeValue(forKey: key)
+            }
+        }
+        processCommandCacheLock.unlock()
+        return cmd
     }
 
     /// Remove stale / unreadable state files (called on the monitor scan path).
@@ -204,13 +246,14 @@ enum AgentHookService {
             }
             try? FileManager.default.removeItem(at: url)
         }
-        // Cap hook.log growth.
-        let log = dir.appendingPathComponent("hook.log")
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: log.path),
-           let size = attrs[.size] as? NSNumber,
-           size.intValue > 512_000
-        {
-            try? FileManager.default.removeItem(at: log)
+        // Cap hook.log growth (new path + legacy inside agent-state).
+        for log in [hookLogURL, dir.appendingPathComponent("hook.log")] {
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: log.path),
+               let size = attrs[.size] as? NSNumber,
+               size.intValue > 512_000
+            {
+                try? FileManager.default.removeItem(at: log)
+            }
         }
     }
 

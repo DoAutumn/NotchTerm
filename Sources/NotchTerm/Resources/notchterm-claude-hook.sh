@@ -18,8 +18,9 @@ case "$STATE" in
 esac
 
 STATE_DIR="${HOME}/Library/Application Support/com.doautumn.notchterm/agent-state"
-LOG="${STATE_DIR}/hook.log"
-mkdir -p "$STATE_DIR"
+# Outside agent-state so directory watchers are not woken by log appends.
+LOG="${HOME}/Library/Application Support/com.doautumn.notchterm/hook.log"
+mkdir -p "$STATE_DIR" "$(dirname "$LOG")"
 
 PAYLOAD_FILE="$(mktemp -t notchterm-claude-hook 2>/dev/null || echo "/tmp/notchterm-claude-hook.$$")"
 python3 -c '
