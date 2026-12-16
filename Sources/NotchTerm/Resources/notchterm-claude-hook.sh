@@ -4,6 +4,11 @@
 #   pretool → awaiting_question if tool is AskUserQuestion, else running
 # stdin: Claude Code hook JSON
 # Do not print to stdout on UserPromptSubmit/SessionStart (would inject context).
+#
+# Under Grok Build, Claude-compat also loads these hooks. If native
+# ~/.grok/hooks/notchterm.json exists, skip entirely — Grok hooks own the
+# busy/idle signal. Never fall back to getppid() (that stuck running on the
+# long-lived grok agent-host and left the notch busy after the turn ended).
 set +e
 
 STATE="${1:-idle}"
@@ -17,7 +22,6 @@ LOG="${STATE_DIR}/hook.log"
 mkdir -p "$STATE_DIR"
 
 PAYLOAD_FILE="$(mktemp -t notchterm-claude-hook 2>/dev/null || echo "/tmp/notchterm-claude-hook.$$")"
-# Use -c so stdin stays the Claude hook JSON (a <<heredoc would steal it).
 python3 -c '
 import select, sys
 path = sys.argv[1]
@@ -35,13 +39,25 @@ while True:
 open(path, "wb").write(b"".join(chunks))
 ' "$PAYLOAD_FILE"
 
-# Walk parents for the `claude` CLI PID.
 AGENT_PID="$(
 python3 - <<'PY'
-import os, subprocess
+import os, re, subprocess
+from pathlib import Path
+
+def cmd_of(pid: int) -> str:
+    try:
+        return subprocess.check_output(
+            ["ps", "-p", str(pid), "-o", "command="],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception:
+        return ""
+
 pid = os.getppid()
-found = None
-for _ in range(16):
+found_claude = None
+saw_grok = False
+for _ in range(24):
     try:
         out = subprocess.check_output(
             ["ps", "-p", str(pid), "-o", "pid=,ppid=,command="],
@@ -57,14 +73,25 @@ for _ in range(16):
         break
     cur, ppid_s, cmd = parts[0], parts[1], parts[2]
     low = cmd.lower()
-    base = low.rsplit("/", 1)[-1]
+    first = low.split(None, 1)[0] if low else ""
+    base = first.rsplit("/", 1)[-1]
+    if (
+        base == "grok"
+        or first.endswith("/grok")
+        or "xai-grok-agent-host" in low
+        or "grok-host-server" in low
+        or "/.grok/bin/agent-host" in low
+        or re.search(r"daemon-\d+\.sock", cmd)
+    ):
+        saw_grok = True
+        break
     if (
         base.startswith("claude")
-        or "/.local/bin/claude" in low
+        or "/.local/bin/claude" in first
         or "claude-code" in low
         or "@anthropic-ai/claude" in low
     ):
-        found = cur
+        found_claude = cur
         break
     try:
         pid = int(ppid_s)
@@ -72,9 +99,22 @@ for _ in range(16):
         break
     if pid <= 1:
         break
-print(found or os.getppid())
+
+# Grok native NotchTerm hooks → do not write (avoids dual signals + host-PID stuck busy).
+if saw_grok and Path.home().joinpath(".grok/hooks/notchterm.json").is_file():
+    print("SKIP")
+elif found_claude:
+    print(found_claude)
+else:
+    # No real claude CLI in the tree — refuse getppid fallback.
+    print("SKIP")
 PY
 )"
+
+if [[ "$AGENT_PID" == "SKIP" ]]; then
+  rm -f "$PAYLOAD_FILE" 2>/dev/null
+  exit 0
+fi
 
 python3 - "$STATE" "$AGENT_PID" "$STATE_DIR" "$PAYLOAD_FILE" "$LOG" <<'PY'
 import json, os, subprocess, sys, time
@@ -83,7 +123,7 @@ state, pid_s, state_dir, payload_path, log_path = sys.argv[1:6]
 try:
     pid = int(pid_s)
 except ValueError:
-    pid = os.getppid()
+    sys.exit(0)
 
 payload = {}
 try:
@@ -102,10 +142,8 @@ def tool_name(p):
     return str(name)
 
 if state == "pretool":
-    # AskUserQuestion is a clarifying prompt, not a normal tool run.
     state = "awaiting_question" if tool_name(payload) == "AskUserQuestion" else "running"
 elif state == "permission":
-    # PermissionRequest also fires for AskUserQuestion; keep「有提问」, don't overwrite with「确认」.
     state = "awaiting_question" if tool_name(payload) == "AskUserQuestion" else "awaiting_permission"
 
 cwd = payload.get("cwd") or ""

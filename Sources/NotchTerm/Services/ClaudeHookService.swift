@@ -116,6 +116,13 @@ enum ClaudeHookService {
             in: hooks["PreCompact"],
             command: runningCmd
         )
+        // Manual /compact is a slash command: no Stop fires; settle on PostCompact.
+        // Auto compact mid-turn must NOT go idle (Stop still owns the turn).
+        hooks["PostCompact"] = upsertNotchTermMatcherGroup(
+            in: hooks["PostCompact"],
+            command: idleCmd,
+            matcher: "manual"
+        )
         // → idle
         hooks["SessionStart"] = upsertNotchTermMatcherGroup(
             in: hooks["SessionStart"],

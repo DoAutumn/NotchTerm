@@ -117,6 +117,28 @@ enum AgentHookService {
 
             let providerRaw = (json["provider"] as? String)?.lowercased()
             let provider = providerRaw.flatMap(AgentProvider.init(rawValue:)) ?? .cursor
+
+            // Reject mis-attributed rows: Claude/Cursor hooks under Grok used to fall
+            // back to getppid() and stick `running` on the long-lived grok agent-host.
+            if let cmd = processCommandLine(pid: pid) {
+                let isGrokHost = cmd.contains("xai-grok-agent-host")
+                    || cmd.contains("grok-host-server")
+                    || cmd.contains("/.grok/bin/agent-host")
+                let isGrokTUI = cmd.split(separator: " ").first.map { token in
+                    let base = String(token).split(separator: "/").last.map(String.init) ?? String(token)
+                    return base == "grok"
+                } ?? false
+                if provider != .grok, isGrokHost || isGrokTUI {
+                    try? FileManager.default.removeItem(at: url)
+                    continue
+                }
+                // Grok busy/idle must key the TUI `grok` process, not the node host.
+                if provider == .grok, isGrokHost {
+                    try? FileManager.default.removeItem(at: url)
+                    continue
+                }
+            }
+
             let sessionTitle = (json["sessionTitle"] as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let hook = HookState(
@@ -135,6 +157,27 @@ enum AgentHookService {
             result[pid] = hook
         }
         return result
+    }
+
+    /// Best-effort `ps` command line for a PID (empty / nil if gone).
+    nonisolated private static func processCommandLine(pid: Int32) -> String? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/ps")
+        proc.arguments = ["-p", String(pid), "-o", "command="]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = Pipe()
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+        } catch {
+            return nil
+        }
+        guard proc.terminationStatus == 0 else { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let cmd = String(data: data, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (cmd?.isEmpty == false) ? cmd : nil
     }
 
     /// Remove stale / unreadable state files (called on the monitor scan path).

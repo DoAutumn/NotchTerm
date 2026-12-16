@@ -26,11 +26,13 @@ enum TerminalTaskKind: String, Codable, Sendable, CaseIterable {
 enum AgentProvider: String, Codable, Sendable {
     case cursor
     case claude
+    case grok
 
     var defaultTitle: String {
         switch self {
         case .cursor: return "Cursor Agent"
         case .claude: return "Claude"
+        case .grok: return "Grok"
         }
     }
 }

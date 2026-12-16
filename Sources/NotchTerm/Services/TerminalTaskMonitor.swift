@@ -584,6 +584,8 @@ final class TerminalTaskMonitor: ObservableObject {
                 command = hook.conversationId.map { "claude --resume \($0)" } ?? "claude"
             case .cursor:
                 command = hook.conversationId.map { "agent --resume \($0)" } ?? "agent"
+            case .grok:
+                command = hook.conversationId.map { "grok --resume \($0)" } ?? "grok"
             }
             // Never trust terminal tab names at collect time — title is often from a
             // previous chat on `--resume`. Titles are applied on the main actor with
